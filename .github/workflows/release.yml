@@ -164,8 +164,12 @@ jobs:
           npm run electron:fix
           npm run native
           npm run build:renderer
+          # Processus principal en TypeScript (#90) ; absent des tags antérieurs.
+          npm run build:main --if-present
           # Échec tôt si l'interface chargée par l'application (#55) n'est pas fabriquée.
           test -f out/renderer/index.html
+          # Échec tôt si le point d'entrée du main (« main » de package.json) manque.
+          test -f "$(node -p "require('./package.json').main")"
 
       - name: Fabriquer la recette puis la prod
         working-directory: source/cpxia
