@@ -178,10 +178,8 @@ jobs:
           CIBLES: ${{ matrix.cibles }}
         run: |
           read -ra cibles <<< "$CIBLES"
-          npx electron-builder --config electron-builder.recette.js "$PLATEFORME" "${cibles[@]}" --publish never
-          mkdir -p sortie
-          mv dist sortie/recette
-          npx electron-builder "$PLATEFORME" "${cibles[@]}" --publish never
+          CONFIG=electron-builder.recette.ts; [ -f "$CONFIG" ] || CONFIG=electron-builder.recette.js
+          npx electron-builder --config "$CONFIG" "$PLATEFORME" "${cibles[@]}" --publish never
           mv dist sortie/prod
           ls -l sortie/recette sortie/prod
 
