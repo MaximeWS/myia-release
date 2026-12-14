@@ -171,6 +171,35 @@ jobs:
           # Échec tôt si le point d'entrée du main (« main » de package.json) manque.
           test -f "$(node -p "require('./package.json').main")"
 
+      # #70 : cpxia/entra.json (ignoré par Git, #129) est embarqué par extraResources.
+      # Sans lui, la mise à jour automatique retirerait la connexion Entra ID des postes.
+      # Variable absente : avertissement, la fabrication continue (inscription DSI en cours).
+      # Valeurs publiques (visibles dans les binaires) : seul le clientId est affiché.
+      - name: Écrire la configuration Entra ID
+        working-directory: source/cpxia
+        env:
+          ENTRA_JSON: ${{ vars.ENTRA_JSON }}
+          SYSTEME: ${{ matrix.systeme }}
+        run: |
+          if [ -z "$ENTRA_JSON" ]; then
+            echo "::warning::Variable ENTRA_JSON absente de l'environnement validation : les binaires n'embarquent pas resources/entra.json."
+            echo "Entra ($SYSTEME) : absent" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf '%s' "$ENTRA_JSON" > entra.json
+          node -e '
+            const fs = require("fs");
+            let config;
+            try { config = JSON.parse(fs.readFileSync("entra.json", "utf8")); }
+            catch { console.error("::error::La variable ENTRA_JSON n\x27est pas un JSON valide."); process.exit(1); }
+            const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            if (config === null || typeof config !== "object" || typeof config.clientId !== "string" || !guid.test(config.clientId)) {
+              console.error("::error::ENTRA_JSON : clientId absent ou qui n\x27est pas un GUID.");
+              process.exit(1);
+            }
+            console.log("entra.json écrit (clientId " + config.clientId + ").");
+          '
+
       - name: Fabriquer la recette puis la prod
         working-directory: source/cpxia
         env:
@@ -184,6 +213,11 @@ jobs:
           mv dist sortie/recette
           npx electron-builder "$PLATEFORME" "${cibles[@]}" --publish never
           mv dist sortie/prod
+          # #70 : latest.yml de prod, lu par electron-updater (Windows ; Linux hors périmètre).
+          if [ "$PLATEFORME" = --win ] && [ ! -f sortie/prod/latest.yml ]; then
+            echo "::error::latest.yml absent de sortie/prod : la configuration build.publish du tag est-elle en place (#70) ?"
+            exit 1
+          fi
           ls -l sortie/recette sortie/prod
 
       # CA-8 : aucun fichier témoin dans la prod.
@@ -203,6 +237,55 @@ jobs:
             if (!liste.some((f) => f.split(barre).join('/').endsWith('/out/renderer/index.html'))) { console.error('interface absente de l\'app.asar de prod (#55)'); process.exit(1); }
             console.log('app.asar de prod : ' + liste.length + ' entrées, aucun fichier témoin, interface (out/renderer/index.html) présente.');
           " "$asar"
+
+      # #70 : latest.yml décide de ce que tous les postes installent (exe non signé, DR-9) :
+      # il doit décrire l'installeur de cette fabrication, au sha512 près.
+      - name: Vérifier latest.yml et entra.json de la prod
+        working-directory: source/cpxia
+        env:
+          PLATEFORME: ${{ matrix.plateforme }}
+          SYSTEME: ${{ matrix.systeme }}
+        run: |
+          if [ "$PLATEFORME" = --win ]; then
+            node -e '
+              const fs = require("fs");
+              const crypto = require("crypto");
+              const brut = fs.readFileSync("sortie/prod/latest.yml", "utf8");
+              const champ = (re) => { const m = re.exec(brut); return m ? m[1].replace(/^["\x27]|["\x27]$/g, "") : ""; };
+              const version = champ(/^version:[ \t]*(.+?)[ \t]*$/m);
+              const chemin = champ(/^path:[ \t]*(.+?)[ \t]*$/m);
+              const sha512 = champ(/^sha512:[ \t]*(.+?)[ \t]*$/m);
+              const attendue = process.env.VERSION_ATTENDUE;
+              const nom = "MyIA-Setup-" + attendue + ".exe";
+              const exe = "sortie/prod/" + nom;
+              const erreurs = [];
+              if (version !== attendue) erreurs.push("latest.yml : version « " + version + " » au lieu de " + attendue + ".");
+              if (chemin !== nom) erreurs.push("latest.yml : path « " + chemin + " » au lieu de " + nom + ".");
+              if (!fs.existsSync(exe)) erreurs.push(nom + " absent de sortie/prod.");
+              else if (sha512 !== crypto.createHash("sha512").update(fs.readFileSync(exe)).digest("base64")) erreurs.push("latest.yml : sha512 différent de celui de " + nom + ".");
+              if (!fs.existsSync(exe + ".blockmap")) erreurs.push(nom + ".blockmap absent de sortie/prod.");
+              if (erreurs.length) { for (const e of erreurs) console.error("::error::" + e); process.exit(1); }
+              console.log("latest.yml : version " + version + ", path et sha512 conformes à " + nom + ", blockmap présent.");
+            '
+          fi
+          if [ ! -f entra.json ]; then
+            echo "entra.json absent (variable ENTRA_JSON non définie) : contrôle ignoré."
+            exit 0
+          fi
+          node -e '
+            const fs = require("fs");
+            const source = JSON.parse(fs.readFileSync("entra.json", "utf8")).clientId;
+            const dossiers = fs.readdirSync("sortie/prod").filter((d) => d.endsWith("-unpacked"));
+            if (dossiers.length === 0) { console.error("::error::Aucun dossier *-unpacked dans sortie/prod."); process.exit(1); }
+            for (const d of dossiers) {
+              const chemin = "sortie/prod/" + d + "/resources/entra.json";
+              if (!fs.existsSync(chemin)) { console.error("::error::" + chemin + " absent : entra.json n\x27est pas embarqué (extraResources)."); process.exit(1); }
+              const embarque = JSON.parse(fs.readFileSync(chemin, "utf8")).clientId;
+              if (embarque !== source) { console.error("::error::" + chemin + " : clientId différent de celui de ENTRA_JSON."); process.exit(1); }
+            }
+            console.log("resources/entra.json embarqué dans la prod, même clientId que ENTRA_JSON.");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "Entra (" + process.env.SYSTEME + ") : clientId " + source + "\n");
+          '
 
       # CA-3 : chaque .exe s'installe et l'application tient 30 secondes.
       - name: Installer et lancer chaque .exe
@@ -262,11 +345,14 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaires-${{ matrix.systeme }}
-          # Installeur, portable et AppImage. Pas de latest*.yml : ils ne servent qu'à
-          # la mise à jour automatique, absente de l'application (#69).
+          # Installeur, portable et AppImage ; pour la prod Windows seulement (#70), le
+          # latest.yml et le blockmap de l'installeur, lus par electron-updater. Ni le
+          # latest.yml de recette (il pointe vers MyIA-Recette-Setup) ni latest-linux.yml.
           path: |
             source/cpxia/sortie/*/MyIA*.exe
             source/cpxia/sortie/*/MyIA*.AppImage
+            source/cpxia/sortie/prod/latest.yml
+            source/cpxia/sortie/prod/MyIA-Setup-*.exe.blockmap
           retention-days: 1
           if-no-files-found: error
 
@@ -480,6 +566,11 @@ jobs:
           gh release download "$TAG" --dir brouillon
           if [ -z "$(ls -A brouillon)" ]; then
             echo "::error::Le brouillon $TAG ne contient aucun fichier."
+            exit 1
+          fi
+          # #70 : sans latest.yml, les postes ne verraient jamais cette version.
+          if [ ! -f brouillon/latest.yml ]; then
+            echo "::error::Le brouillon $TAG ne contient pas latest.yml (brouillon d'avant #70) : relance une rc."
             exit 1
           fi
           for f in brouillon/*; do
