@@ -173,31 +173,33 @@ jobs:
 
       # #70 : cpxia/entra.json (ignoré par Git, #129) est embarqué par extraResources.
       # Sans lui, la mise à jour automatique retirerait la connexion Entra ID des postes.
-      # Variable absente : avertissement, la fabrication continue (inscription DSI en cours).
-      # Valeurs publiques (visibles dans les binaires) : seul le clientId est affiché.
+      # Variable absente, vide ou refusée par validerConfigEntra (celle de l'application
+      # fabriquée, out/main/config/entra.js) : la fabrication s'arrête (#180).
+      # Valeurs publiques (visibles dans les binaires) : seul le clientId est affiché ;
+      # en cas de refus, seul le nom du champ en cause l'est.
       - name: Écrire la configuration Entra ID
         working-directory: source/cpxia
         env:
           ENTRA_JSON: ${{ vars.ENTRA_JSON }}
-          SYSTEME: ${{ matrix.systeme }}
         run: |
           if [ -z "$ENTRA_JSON" ]; then
-            echo "::warning::Variable ENTRA_JSON absente de l'environnement validation : les binaires n'embarquent pas resources/entra.json."
-            echo "Entra ($SYSTEME) : absent" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "::error::Variable ENTRA_JSON absente ou vide dans l'environnement validation : fabrication refusée (#180)."
+            exit 1
           fi
-          printf '%s' "$ENTRA_JSON" > entra.json
+          if [ ! -f out/main/config/entra.js ]; then
+            echo "::error::out/main/config/entra.js absent : configuration Entra non vérifiable, fabrication refusée (#180)."
+            exit 1
+          fi
           node -e '
-            const fs = require("fs");
             let config;
-            try { config = JSON.parse(fs.readFileSync("entra.json", "utf8")); }
+            try { config = JSON.parse(process.env.ENTRA_JSON); }
             catch { console.error("::error::La variable ENTRA_JSON n\x27est pas un JSON valide."); process.exit(1); }
-            const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-            if (config === null || typeof config !== "object" || typeof config.clientId !== "string" || !guid.test(config.clientId)) {
-              console.error("::error::ENTRA_JSON : clientId absent ou qui n\x27est pas un GUID.");
-              process.exit(1);
-            }
-            console.log("entra.json écrit (clientId " + config.clientId + ").");
+            const { validerConfigEntra } = require("./out/main/config/entra.js");
+            const journal = (m) => console.error("::error::ENTRA_JSON refusée, champ en cause : " + m.replace(/^\[entra\] configuration ignorée : /, ""));
+            const valide = validerConfigEntra(config, journal);
+            if (valide === null) process.exit(1);
+            require("fs").writeFileSync("entra.json", process.env.ENTRA_JSON);
+            console.log("entra.json écrit (clientId " + valide.clientId + ").");
           '
 
       - name: Fabriquer la recette puis la prod
@@ -240,6 +242,7 @@ jobs:
 
       # #70 : latest.yml décide de ce que tous les postes installent (exe non signé, DR-9) :
       # il doit décrire l'installeur de cette fabrication, au sha512 près.
+      # #180 : entra.json est toujours écrit (l'étape précédente s'arrête sinon) ; son absence est une erreur.
       - name: Vérifier latest.yml et entra.json de la prod
         working-directory: source/cpxia
         env:
@@ -269,8 +272,8 @@ jobs:
             '
           fi
           if [ ! -f entra.json ]; then
-            echo "entra.json absent (variable ENTRA_JSON non définie) : contrôle ignoré."
-            exit 0
+            echo "::error::entra.json absent de source/cpxia : fabrication refusée (#180)."
+            exit 1
           fi
           node -e '
             const fs = require("fs");
