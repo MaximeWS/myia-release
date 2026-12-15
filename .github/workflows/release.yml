@@ -7,8 +7,10 @@ name: Release
 #
 #   Tag de rc   (v1.X-rcN) : controle → fabriquer (accord) → attester → publier-recette
 #                            pre-release v1.X-rcN + brouillon de prod v1.X (créé ou remplacé)
-#   Tag de prod (v1.X)     : controle → verifier-prod (accord) → publier-prod
-#                            le brouillon v1.X devient la release « latest », sans refabrication
+#   Version de prod (v1.X) : controle → verifier-prod (accord) → publier-prod
+#                            aucun tag v1.X ni main exigé dans le dépôt privé : la source est la
+#                            dernière rc ; le brouillon v1.X devient la release « latest »,
+#                            sans refabrication (#182)
 #
 # Règles : workflow_dispatch seul (jamais de pull_request), actions épinglées
 # par SHA, aucune donnée de l'événement par ${{ }} dans une commande, pas de
@@ -458,11 +460,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Tag de prod : aucune fabrication. Le code du tag doit être celui de la
-  # dernière rc, et le brouillon doit venir de cette rc.
+  # Prod : aucune fabrication, aucun tag v1.X ni main dans le dépôt privé (#182).
+  # La source est la dernière rc v1.X-rcN du dépôt privé ; le brouillon doit
+  # venir de cette rc, avec le même arbre.
   # ---------------------------------------------------------------------------
   verifier-prod:
-    name: Vérifier le tag de prod
+    name: Vérifier la dernière rc
     needs: controle
     if: needs.controle.outputs.type == 'prod'
     environment: validation
@@ -477,47 +480,40 @@ jobs:
       TAG: ${{ inputs.tag }}
       VERSION_ATTENDUE: 1.${{ needs.controle.outputs.mineure }}.0
     steps:
-      # Seul cpxia/package.json est extrait : la comparaison porte sur l'arbre Git.
-      - name: Récupérer le tag du dépôt privé
+      # Branche par défaut du dépôt privé, historique complet et tags : seul
+      # cpxia/package.json de la branche par défaut est extrait (sparse-checkout).
+      # Pas de filtre blob:none : sans accès au dépôt après le checkout
+      # (persist-credentials: false), git show du package.json de la rc ne
+      # pourrait pas télécharger son blob. La comparaison porte sur l'arbre Git
+      # de la dernière rc.
+      - name: Récupérer les tags du dépôt privé
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ secrets.SOURCE_DEPOT }}
           ssh-key: ${{ secrets.SOURCE_CLE }}
-          ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
-          filter: blob:none
           fetch-depth: 0
           sparse-checkout: cpxia/package.json
           sparse-checkout-cone-mode: false
           path: source
 
-      - name: Comparer avec la dernière rc
+      - name: Retrouver la dernière rc
         id: comparaison
         working-directory: source
         run: |
-          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
-          arbre=$(git rev-parse "refs/tags/$TAG^{tree}")
-          if ! git merge-base --is-ancestor "$commit" origin/main; then
-            echo "::error::Le commit du tag $TAG n'est pas sur main : publication refusée."
-            exit 1
-          fi
-          version=$(node -p "require('./cpxia/package.json').version")
-          if [ "$version" != "$VERSION_ATTENDUE" ]; then
-            echo "::error::Version de cpxia/package.json ($version) différente de celle du tag $TAG ($VERSION_ATTENDUE)."
-            exit 1
-          fi
           derniere=$(git tag -l "$TAG-rc*" | sed -n "s/^$TAG-rc\([1-9][0-9]*\)$/\1/p" | sort -n | tail -n 1)
           if [ -z "$derniere" ]; then
             echo "::error::Aucune rc $TAG-rcN sur le dépôt privé : rien à publier."
             exit 1
           fi
           rc="$TAG-rc$derniere"
-          arbre_rc=$(git rev-parse "refs/tags/$rc^{tree}")
-          if [ "$arbre" != "$arbre_rc" ]; then
-            echo "::error::Le code de $TAG diffère de celui de $rc (arbre $arbre ≠ $arbre_rc). Pose une nouvelle rc, puis refais la MR."
+          version=$(git show "refs/tags/$rc:cpxia/package.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+          if [ "$version" != "$VERSION_ATTENDUE" ]; then
+            echo "::error::Version de cpxia/package.json dans $rc ($version) différente de celle attendue pour $TAG ($VERSION_ATTENDUE)."
             exit 1
           fi
-          echo "$TAG : même arbre que $rc ($arbre)."
+          arbre=$(git rev-parse "refs/tags/$rc^{tree}")
+          echo "$TAG : dernière rc $rc (arbre $arbre)."
           {
             echo "rc=$rc"
             echo "arbre=$arbre"
