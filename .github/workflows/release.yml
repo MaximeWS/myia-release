@@ -80,7 +80,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
-  # Tag de rc : fabrication Windows et Linux, après un seul accord.
+  # Tag de rc : fabrication Windows, après un seul accord.
   # ---------------------------------------------------------------------------
   fabriquer:
     name: Fabriquer (${{ matrix.systeme }})
@@ -100,10 +100,6 @@ jobs:
             os: windows-latest
             plateforme: --win
             cibles: nsis portable
-          - systeme: linux
-            os: ubuntu-latest
-            plateforme: --linux
-            cibles: AppImage
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       arbre: ${{ steps.source.outputs.arbre }}
@@ -217,7 +213,7 @@ jobs:
           mv dist sortie/recette
           npx electron-builder "$PLATEFORME" "${cibles[@]}" --publish never
           mv dist sortie/prod
-          # #70 : latest.yml de prod, lu par electron-updater (Windows ; Linux hors périmètre).
+          # #70 : latest.yml de prod, lu par electron-updater (Windows).
           if [ "$PLATEFORME" = --win ] && [ ! -f sortie/prod/latest.yml ]; then
             echo "::error::latest.yml absent de sortie/prod : la configuration build.publish du tag est-elle en place (#70) ?"
             exit 1
@@ -350,12 +346,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaires-${{ matrix.systeme }}
-          # Installeur, portable et AppImage ; pour la prod Windows seulement (#70), le
-          # latest.yml et le blockmap de l'installeur, lus par electron-updater. Ni le
-          # latest.yml de recette (il pointe vers MyIA-Recette-Setup) ni latest-linux.yml.
+          # Installeur et portable ; pour la prod seulement (#70), le latest.yml et le
+          # blockmap de l'installeur, lus par electron-updater. Pas le latest.yml de
+          # recette (il pointe vers MyIA-Recette-Setup).
           path: |
             source/cpxia/sortie/*/MyIA*.exe
-            source/cpxia/sortie/*/MyIA*.AppImage
             source/cpxia/sortie/prod/latest.yml
             source/cpxia/sortie/prod/MyIA-Setup-*.exe.blockmap
           retention-days: 1
@@ -374,7 +369,7 @@ jobs:
       - name: Récupérer les binaires
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: binaires-*
+          name: binaires-windows
           path: binaires
 
       - name: Attester la provenance
@@ -402,7 +397,7 @@ jobs:
       - name: Récupérer les binaires
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: binaires-*
+          name: binaires-windows
           path: binaires
 
       - name: Vérifier les releases existantes
@@ -427,7 +422,7 @@ jobs:
       - name: Publier la pre-release de recette
         run: |
           shopt -s nullglob
-          fichiers=(binaires/*/recette/*)
+          fichiers=(binaires/recette/*)
           printf '%s\n' "${fichiers[@]}"
           notes="Version de recette $TAG, fabriquée et attestée par GitHub Actions. Binaires non signés : usage réservé à l'équipe et à la recette."
           gh release create "$TAG" --prerelease --target main --title "$TAG" --notes "$notes" "${fichiers[@]}"
@@ -440,7 +435,7 @@ jobs:
             gh release delete "$PROD" --yes
             echo "Ancien brouillon $PROD remplacé."
           fi
-          fichiers=(binaires/*/prod/*)
+          fichiers=(binaires/prod/*)
           printf '%s\n' "${fichiers[@]}"
           notes=$(printf 'Version de prod %s, fabriquée avec la rc %s. Binaires non signés : usage réservé à l’équipe.\n\nrc: %s\ncommit: %s\narbre: %s\n' \
             "$PROD" "$TAG" "$TAG" "$COMMIT" "$ARBRE")
