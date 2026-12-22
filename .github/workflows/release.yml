@@ -1,9 +1,11 @@
 name: Release
 
-# Fabrique, atteste et publie les binaires MyIA depuis ce dépôt public (#38).
+# Fabrique, atteste et publie les binaires de l'application depuis ce dépôt public (#38).
 # Le code source vient du dépôt privé, lu avec une clé en lecture seule
 # (secrets SOURCE_* de l'environnement « validation »), après l'accord de
 # Hamza ou de Martin. Aucun code source n'est conservé ici.
+# Aucun nom d'application n'est codé ici (#221) : les noms des binaires sont lus
+# dans la source fabriquée (cpxia/scripts/noms-binaires.mts).
 #
 #   Tag de rc   (v1.X-rcN) : controle → fabriquer (accord) → attester → publier-recette
 #                            pre-release v1.X-rcN + brouillon de prod v1.X (créé ou remplacé)
@@ -169,6 +171,36 @@ jobs:
           # Échec tôt si le point d'entrée du main (« main » de package.json) manque.
           test -f "$(node -p "require('./package.json').main")"
 
+      # #221 : les noms des binaires (produit, exécutable, installeur, portable, de
+      # prod et de recette) sont calculés par la source fabriquée à partir de ses
+      # configurations ; ce workflow n'en code aucun. Le script les valide (ni joker,
+      # ni séparateur de chemin, ni saut de ligne) : ils servent de filtre et de chemin.
+      # Le JSON est écrit dans RUNNER_TEMP, hors de la source, et son chemin passe par
+      # NOMS_BINAIRES aux étapes suivantes.
+      - name: Lire les noms des binaires
+        id: noms
+        working-directory: source/cpxia
+        run: |
+          if [ ! -f scripts/noms-binaires.mts ]; then
+            echo "::error::scripts/noms-binaires.mts absent du tag $TAG : tag antérieur au #221, ses noms de binaires ne sont pas lisibles. Fabrique avec un tag plus récent."
+            exit 1
+          fi
+          fichier="$RUNNER_TEMP/noms-binaires.json"
+          node scripts/noms-binaires.mts > "$fichier"
+          echo "NOMS_BINAIRES=$fichier" >> "$GITHUB_ENV"
+          NOMS_BINAIRES="$fichier" node -e '
+            const fs = require("fs");
+            const n = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
+            console.log(JSON.stringify(n, null, 2));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              "installeur_prod=" + n.prod.installeur,
+              "portable_prod=" + n.prod.portable,
+              "installeur_recette=" + n.recette.installeur,
+              "portable_recette=" + n.recette.portable,
+              ""
+            ].join("\n"));
+          '
+
       # #70 : cpxia/entra.json (ignoré par Git, #129) est embarqué par extraResources.
       # Sans lui, la mise à jour automatique retirerait la connexion Entra ID des postes.
       # Variable absente, vide ou refusée par validerConfigEntra (celle de l'application
@@ -220,6 +252,34 @@ jobs:
           fi
           ls -l sortie/recette sortie/prod
 
+      # #221 : chaque fichier annoncé par la source existe réellement, et l'exécutable
+      # déduit de la configuration est bien celui de l'application dépliée.
+      - name: Vérifier les binaires fabriqués
+        working-directory: source/cpxia
+        env:
+          PLATEFORME: ${{ matrix.plateforme }}
+        run: |
+          if [ "$PLATEFORME" = --win ]; then
+            node -e '
+              const fs = require("fs");
+              const noms = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
+              const erreurs = [];
+              for (const env of ["recette", "prod"]) {
+                const dossier = "sortie/" + env;
+                for (const fichier of [noms[env].installeur, noms[env].portable]) {
+                  if (!fs.existsSync(dossier + "/" + fichier)) erreurs.push(fichier + " absent de " + dossier + " (nom lu dans la source).");
+                }
+                const depliés = fs.readdirSync(dossier).filter((d) => d.endsWith("-unpacked"));
+                if (depliés.length === 0) erreurs.push("Aucun dossier *-unpacked dans " + dossier + ".");
+                for (const d of depliés) {
+                  if (!fs.existsSync(dossier + "/" + d + "/" + noms[env].executable)) erreurs.push(noms[env].executable + " absent de " + dossier + "/" + d + " : la règle de nom de l\x27exécutable ne correspond pas au réel.");
+                }
+              }
+              if (erreurs.length) { for (const e of erreurs) console.error("::error::" + e); process.exit(1); }
+              console.log("Installeurs, portables et exécutables conformes aux noms lus dans la source.");
+            '
+          fi
+
       # CA-8 : aucun fichier témoin dans la prod.
       - name: Vérifier que la prod n'embarque aucune donnée témoin
         working-directory: source/cpxia
@@ -257,9 +317,11 @@ jobs:
               const chemin = champ(/^path:[ \t]*(.+?)[ \t]*$/m);
               const sha512 = champ(/^sha512:[ \t]*(.+?)[ \t]*$/m);
               const attendue = process.env.VERSION_ATTENDUE;
-              const nom = "MyIA-Setup-" + attendue + ".exe";
+              const noms = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
+              const nom = noms.prod.installeur;
               const exe = "sortie/prod/" + nom;
               const erreurs = [];
+              if (noms.version !== attendue) erreurs.push("Noms de la source : version « " + noms.version + " » au lieu de " + attendue + ".");
               if (version !== attendue) erreurs.push("latest.yml : version « " + version + " » au lieu de " + attendue + ".");
               if (chemin !== nom) erreurs.push("latest.yml : path « " + chemin + " » au lieu de " + nom + ".");
               if (!fs.existsSync(exe)) erreurs.push(nom + " absent de sortie/prod.");
@@ -289,31 +351,35 @@ jobs:
           '
 
       # CA-3 : chaque .exe s'installe et l'application tient 30 secondes.
+      # #221 : noms (installeur, exécutable, processus) lus dans NOMS_BINAIRES.
       - name: Installer et lancer chaque .exe
         if: matrix.systeme == 'windows'
         shell: pwsh
         working-directory: source/cpxia
         run: |
           Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          $noms = Get-Content $env:NOMS_BINAIRES -Raw | ConvertFrom-Json
           $essais = @(
-            @{ Dossier = 'sortie/recette'; Nom = 'MyIA Recette' },
-            @{ Dossier = 'sortie/prod';    Nom = 'MyIA' }
+            @{ Dossier = 'sortie/recette'; Noms = $noms.recette },
+            @{ Dossier = 'sortie/prod';    Noms = $noms.prod }
           )
           foreach ($essai in $essais) {
-            $setup = Get-ChildItem $essai.Dossier -Filter 'MyIA*-Setup-*.exe' | Select-Object -First 1
-            if (-not $setup) { throw "Installeur introuvable dans $($essai.Dossier)." }
-            $installation = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
-            if ($installation.ExitCode -ne 0) { throw "$($setup.Name) : installation en échec (code $($installation.ExitCode))." }
-            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter "$($essai.Nom).exe" | Select-Object -First 1
-            if (-not $exe) { throw "$($essai.Nom).exe introuvable après l'installation." }
+            $executable = $essai.Noms.executable
+            $processus = [IO.Path]::GetFileNameWithoutExtension($executable)
+            $setup = Join-Path $essai.Dossier $essai.Noms.installeur
+            if (-not (Test-Path $setup -PathType Leaf)) { throw "Installeur $($essai.Noms.installeur) introuvable dans $($essai.Dossier)." }
+            $installation = Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList '/S' -Wait -PassThru
+            if ($installation.ExitCode -ne 0) { throw "$($essai.Noms.installeur) : installation en échec (code $($installation.ExitCode))." }
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter $executable | Select-Object -First 1
+            if (-not $exe) { throw "$executable introuvable après l'installation." }
             # L'installeur peut lancer l'application : on repart d'aucune instance (verrou d'instance unique).
-            Get-Process -Name $essai.Nom -ErrorAction SilentlyContinue | Stop-Process -Force
+            Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
             Start-Sleep -Seconds 2
             $appli = Start-Process -FilePath $exe.FullName -PassThru
             Start-Sleep -Seconds 30
-            if ($appli.HasExited) { throw "$($essai.Nom) s'est arrêté avant 30 secondes (code $($appli.ExitCode))." }
-            Write-Host "$($essai.Nom) : démarré et toujours actif après 30 secondes."
-            Get-Process -Name $essai.Nom -ErrorAction SilentlyContinue | Stop-Process -Force
+            if ($appli.HasExited) { throw "$processus s'est arrêté avant 30 secondes (code $($appli.ExitCode))." }
+            Write-Host "$processus : démarré et toujours actif après 30 secondes."
+            Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
           }
 
       # #69 : chaque portable démarre sans installation et l'application tient 30 secondes.
@@ -324,20 +390,22 @@ jobs:
         working-directory: source/cpxia
         run: |
           Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          $noms = Get-Content $env:NOMS_BINAIRES -Raw | ConvertFrom-Json
           $essais = @(
-            @{ Dossier = 'sortie/recette'; Nom = 'MyIA Recette' },
-            @{ Dossier = 'sortie/prod';    Nom = 'MyIA' }
+            @{ Dossier = 'sortie/recette'; Noms = $noms.recette },
+            @{ Dossier = 'sortie/prod';    Noms = $noms.prod }
           )
           foreach ($essai in $essais) {
-            $portable = Get-ChildItem $essai.Dossier -Filter 'MyIA*-portable-*.exe' | Select-Object -First 1
-            if (-not $portable) { throw "Portable introuvable dans $($essai.Dossier)." }
-            Get-Process -Name $essai.Nom -ErrorAction SilentlyContinue | Stop-Process -Force
+            $processus = [IO.Path]::GetFileNameWithoutExtension($essai.Noms.executable)
+            $portable = Join-Path $essai.Dossier $essai.Noms.portable
+            if (-not (Test-Path $portable -PathType Leaf)) { throw "Portable $($essai.Noms.portable) introuvable dans $($essai.Dossier)." }
+            Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
             Start-Sleep -Seconds 2
-            $lanceur = Start-Process -FilePath $portable.FullName -PassThru
+            $lanceur = Start-Process -FilePath (Resolve-Path $portable).Path -PassThru
             Start-Sleep -Seconds 30
-            $appli = Get-Process -Name $essai.Nom -ErrorAction SilentlyContinue
-            if (-not $appli) { throw "$($portable.Name) : l'application n'est plus active après 30 secondes." }
-            Write-Host "$($portable.Name) : démarré et toujours actif après 30 secondes."
+            $appli = Get-Process -Name $processus -ErrorAction SilentlyContinue
+            if (-not $appli) { throw "$($essai.Noms.portable) : l'application n'est plus active après 30 secondes." }
+            Write-Host "$($essai.Noms.portable) : démarré et toujours actif après 30 secondes."
             $appli | Stop-Process -Force
             if (-not $lanceur.HasExited) { Stop-Process -Id $lanceur.Id -Force -ErrorAction SilentlyContinue }
           }
@@ -348,11 +416,14 @@ jobs:
           name: binaires-${{ matrix.systeme }}
           # Installeur et portable ; pour la prod seulement (#70), le latest.yml et le
           # blockmap de l'installeur, lus par electron-updater. Pas le latest.yml de
-          # recette (il pointe vers MyIA-Recette-Setup).
+          # recette (il pointe vers l'installeur de recette). Noms lus dans la source (#221).
           path: |
-            source/cpxia/sortie/*/MyIA*.exe
+            source/cpxia/sortie/recette/${{ steps.noms.outputs.installeur_recette }}
+            source/cpxia/sortie/recette/${{ steps.noms.outputs.portable_recette }}
+            source/cpxia/sortie/prod/${{ steps.noms.outputs.installeur_prod }}
+            source/cpxia/sortie/prod/${{ steps.noms.outputs.portable_prod }}
             source/cpxia/sortie/prod/latest.yml
-            source/cpxia/sortie/prod/MyIA-Setup-*.exe.blockmap
+            source/cpxia/sortie/prod/${{ steps.noms.outputs.installeur_prod }}.blockmap
           retention-days: 1
           if-no-files-found: error
 
