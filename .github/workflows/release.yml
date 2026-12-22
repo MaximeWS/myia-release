@@ -7,7 +7,7 @@ name: Release
 # Aucun nom d'application n'est codé ici (#221) : les noms des binaires sont lus
 # dans la source fabriquée (cpxia/scripts/noms-binaires.mts).
 #
-#   Tag de rc   (v1.X-rcN) : controle → fabriquer (accord) → attester → publier-recette
+#   Tag de rc   (v1.X-rcN) : controle → fabriquer (recette ∥ prod, un accord) → attester → publier-recette
 #                            pre-release v1.X-rcN + brouillon de prod v1.X (créé ou remplacé)
 #   Version de prod (v1.X) : controle → verifier-prod (accord) → publier-prod
 #                            aucun tag v1.X ni main exigé dans le dépôt privé : la source est la
@@ -39,10 +39,7 @@ defaults:
   run:
     shell: bash
 
-env:
-  # Node d'Electron 45, comme qualite.yml et nr.yml du dépôt privé (#54, #71).
-  NODE_VERSION: '24.22.3'
-  NPM_VERSION: '11.20.0'
+# Node de cpxia/.nvmrc et npm de packageManager, comme le dépôt privé (#204).
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -83,30 +80,32 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Tag de rc : fabrication Windows, après un seul accord.
+  # #203 : recette et prod en parallèle, un job par côté. Les deux attendent
+  # l'accord de « validation » en même temps ; un seul « Approve and deploy »
+  # les libère toutes les deux.
   # ---------------------------------------------------------------------------
   fabriquer:
-    name: Fabriquer (${{ matrix.systeme }})
+    name: Fabriquer la ${{ matrix.cote }}
     needs: controle
     if: needs.controle.outputs.type == 'rc'
     environment: validation
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 45
     permissions:
       contents: read
     strategy:
+      # Un côté en échec annule l'autre : aucune release (CA-3).
       fail-fast: true
       matrix:
-        include:
-          # Windows : installeur et portable (#69).
-          - systeme: windows
-            os: windows-latest
-            plateforme: --win
-            cibles: nsis portable
+        # Installeur et portable pour chaque côté (#69). Les noms viennent de la source (#221).
+        cote: [recette, prod]
+    # Même tag pour les deux côtés : commit et arbre identiques.
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       arbre: ${{ steps.source.outputs.arbre }}
     env:
       TAG: ${{ inputs.tag }}
+      COTE: ${{ matrix.cote }}
       VERSION_ATTENDUE: 1.${{ needs.controle.outputs.mineure }}.0
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
@@ -123,9 +122,10 @@ jobs:
           path: source
 
       - name: Installer Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: source/cpxia/.nvmrc
+          package-manager-cache: false
 
       - name: Vérifier le tag (develop, version du package)
         id: source
@@ -153,7 +153,14 @@ jobs:
         run: rm -rf source/.git
 
       - name: Utiliser la version de npm validée
-        run: npm install --global "npm@$NPM_VERSION"
+        run: |
+          npm_version=$(node -p "require('./source/cpxia/package.json').packageManager")
+          if [[ ! "$npm_version" =~ ^npm@[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::packageManager absent ou invalide dans cpxia/package.json : $npm_version"
+            exit 1
+          fi
+          npm install --global "$npm_version"
+          npm --version
 
       # --ignore-scripts : « prepare » appelle git, absent ici ; les scripts
       # utiles sont lancés juste après, un par un.
@@ -176,7 +183,8 @@ jobs:
       # configurations ; ce workflow n'en code aucun. Le script les valide (ni joker,
       # ni séparateur de chemin, ni saut de ligne) : ils servent de filtre et de chemin.
       # Le JSON est écrit dans RUNNER_TEMP, hors de la source, et son chemin passe par
-      # NOMS_BINAIRES aux étapes suivantes.
+      # NOMS_BINAIRES aux étapes suivantes. #203 : chaque job n'utilise que les noms de
+      # son côté (COTE) ; les sorties de l'étape servent au chemin de l'artefact.
       - name: Lire les noms des binaires
         id: noms
         working-directory: source/cpxia
@@ -192,11 +200,10 @@ jobs:
             const fs = require("fs");
             const n = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
             console.log(JSON.stringify(n, null, 2));
+            const c = n[process.env.COTE];
             fs.appendFileSync(process.env.GITHUB_OUTPUT, [
-              "installeur_prod=" + n.prod.installeur,
-              "portable_prod=" + n.prod.portable,
-              "installeur_recette=" + n.recette.installeur,
-              "portable_recette=" + n.recette.portable,
+              "installeur=" + c.installeur,
+              "portable=" + c.portable,
               ""
             ].join("\n"));
           '
@@ -232,56 +239,50 @@ jobs:
             console.log("entra.json écrit (clientId " + valide.clientId + ").");
           '
 
-      - name: Fabriquer la recette puis la prod
+      - name: Fabriquer la ${{ matrix.cote }}
         working-directory: source/cpxia
-        env:
-          PLATEFORME: ${{ matrix.plateforme }}
-          CIBLES: ${{ matrix.cibles }}
         run: |
-          read -ra cibles <<< "$CIBLES"
-          CONFIG=electron-builder.recette.ts; [ -f "$CONFIG" ] || CONFIG=electron-builder.recette.js
-          npx electron-builder --config "$CONFIG" "$PLATEFORME" "${cibles[@]}" --publish never
+          config=()
+          if [ "$COTE" = recette ]; then
+            CONFIG=electron-builder.recette.ts; [ -f "$CONFIG" ] || CONFIG=electron-builder.recette.js
+            config=(--config "$CONFIG")
+          fi
+          npx electron-builder "${config[@]}" --win nsis portable --publish never
           mkdir -p sortie
-          mv dist sortie/recette
-          npx electron-builder "$PLATEFORME" "${cibles[@]}" --publish never
-          mv dist sortie/prod
-          # #70 : latest.yml de prod, lu par electron-updater (Windows).
-          if [ "$PLATEFORME" = --win ] && [ ! -f sortie/prod/latest.yml ]; then
+          mv dist "sortie/$COTE"
+          # #70 : latest.yml de prod, lu par electron-updater.
+          if [ "$COTE" = prod ] && [ ! -f sortie/prod/latest.yml ]; then
             echo "::error::latest.yml absent de sortie/prod : la configuration build.publish du tag est-elle en place (#70) ?"
             exit 1
           fi
-          ls -l sortie/recette sortie/prod
+          ls -l "sortie/$COTE"
 
       # #221 : chaque fichier annoncé par la source existe réellement, et l'exécutable
       # déduit de la configuration est bien celui de l'application dépliée.
       - name: Vérifier les binaires fabriqués
         working-directory: source/cpxia
-        env:
-          PLATEFORME: ${{ matrix.plateforme }}
         run: |
-          if [ "$PLATEFORME" = --win ]; then
-            node -e '
-              const fs = require("fs");
-              const noms = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
-              const erreurs = [];
-              for (const env of ["recette", "prod"]) {
-                const dossier = "sortie/" + env;
-                for (const fichier of [noms[env].installeur, noms[env].portable]) {
-                  if (!fs.existsSync(dossier + "/" + fichier)) erreurs.push(fichier + " absent de " + dossier + " (nom lu dans la source).");
-                }
-                const depliés = fs.readdirSync(dossier).filter((d) => d.endsWith("-unpacked"));
-                if (depliés.length === 0) erreurs.push("Aucun dossier *-unpacked dans " + dossier + ".");
-                for (const d of depliés) {
-                  if (!fs.existsSync(dossier + "/" + d + "/" + noms[env].executable)) erreurs.push(noms[env].executable + " absent de " + dossier + "/" + d + " : la règle de nom de l\x27exécutable ne correspond pas au réel.");
-                }
-              }
-              if (erreurs.length) { for (const e of erreurs) console.error("::error::" + e); process.exit(1); }
-              console.log("Installeurs, portables et exécutables conformes aux noms lus dans la source.");
-            '
-          fi
+          node -e '
+            const fs = require("fs");
+            const env = process.env.COTE;
+            const noms = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"))[env];
+            const erreurs = [];
+            const dossier = "sortie/" + env;
+            for (const fichier of [noms.installeur, noms.portable]) {
+              if (!fs.existsSync(dossier + "/" + fichier)) erreurs.push(fichier + " absent de " + dossier + " (nom lu dans la source).");
+            }
+            const depliés = fs.readdirSync(dossier).filter((d) => d.endsWith("-unpacked"));
+            if (depliés.length === 0) erreurs.push("Aucun dossier *-unpacked dans " + dossier + ".");
+            for (const d of depliés) {
+              if (!fs.existsSync(dossier + "/" + d + "/" + noms.executable)) erreurs.push(noms.executable + " absent de " + dossier + "/" + d + " : la règle de nom de l\x27exécutable ne correspond pas au réel.");
+            }
+            if (erreurs.length) { for (const e of erreurs) console.error("::error::" + e); process.exit(1); }
+            console.log("Installeur, portable et exécutable conformes aux noms lus dans la source (" + env + ").");
+          '
 
       # CA-8 : aucun fichier témoin dans la prod.
       - name: Vérifier que la prod n'embarque aucune donnée témoin
+        if: matrix.cote == 'prod'
         working-directory: source/cpxia
         run: |
           asar=$(find sortie/prod -name app.asar -path '*resources*' | head -n 1)
@@ -302,35 +303,31 @@ jobs:
       # il doit décrire l'installeur de cette fabrication, au sha512 près.
       # #180 : entra.json est toujours écrit (l'étape précédente s'arrête sinon) ; son absence est une erreur.
       - name: Vérifier latest.yml et entra.json de la prod
+        if: matrix.cote == 'prod'
         working-directory: source/cpxia
-        env:
-          PLATEFORME: ${{ matrix.plateforme }}
-          SYSTEME: ${{ matrix.systeme }}
         run: |
-          if [ "$PLATEFORME" = --win ]; then
-            node -e '
-              const fs = require("fs");
-              const crypto = require("crypto");
-              const brut = fs.readFileSync("sortie/prod/latest.yml", "utf8");
-              const champ = (re) => { const m = re.exec(brut); return m ? m[1].replace(/^["\x27]|["\x27]$/g, "") : ""; };
-              const version = champ(/^version:[ \t]*(.+?)[ \t]*$/m);
-              const chemin = champ(/^path:[ \t]*(.+?)[ \t]*$/m);
-              const sha512 = champ(/^sha512:[ \t]*(.+?)[ \t]*$/m);
-              const attendue = process.env.VERSION_ATTENDUE;
-              const noms = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
-              const nom = noms.prod.installeur;
-              const exe = "sortie/prod/" + nom;
-              const erreurs = [];
-              if (noms.version !== attendue) erreurs.push("Noms de la source : version « " + noms.version + " » au lieu de " + attendue + ".");
-              if (version !== attendue) erreurs.push("latest.yml : version « " + version + " » au lieu de " + attendue + ".");
-              if (chemin !== nom) erreurs.push("latest.yml : path « " + chemin + " » au lieu de " + nom + ".");
-              if (!fs.existsSync(exe)) erreurs.push(nom + " absent de sortie/prod.");
-              else if (sha512 !== crypto.createHash("sha512").update(fs.readFileSync(exe)).digest("base64")) erreurs.push("latest.yml : sha512 différent de celui de " + nom + ".");
-              if (!fs.existsSync(exe + ".blockmap")) erreurs.push(nom + ".blockmap absent de sortie/prod.");
-              if (erreurs.length) { for (const e of erreurs) console.error("::error::" + e); process.exit(1); }
-              console.log("latest.yml : version " + version + ", path et sha512 conformes à " + nom + ", blockmap présent.");
-            '
-          fi
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const brut = fs.readFileSync("sortie/prod/latest.yml", "utf8");
+            const champ = (re) => { const m = re.exec(brut); return m ? m[1].replace(/^["\x27]|["\x27]$/g, "") : ""; };
+            const version = champ(/^version:[ \t]*(.+?)[ \t]*$/m);
+            const chemin = champ(/^path:[ \t]*(.+?)[ \t]*$/m);
+            const sha512 = champ(/^sha512:[ \t]*(.+?)[ \t]*$/m);
+            const attendue = process.env.VERSION_ATTENDUE;
+            const noms = JSON.parse(fs.readFileSync(process.env.NOMS_BINAIRES, "utf8"));
+            const nom = noms.prod.installeur;
+            const exe = "sortie/prod/" + nom;
+            const erreurs = [];
+            if (noms.version !== attendue) erreurs.push("Noms de la source : version « " + noms.version + " » au lieu de " + attendue + ".");
+            if (version !== attendue) erreurs.push("latest.yml : version « " + version + " » au lieu de " + attendue + ".");
+            if (chemin !== nom) erreurs.push("latest.yml : path « " + chemin + " » au lieu de " + nom + ".");
+            if (!fs.existsSync(exe)) erreurs.push(nom + " absent de sortie/prod.");
+            else if (sha512 !== crypto.createHash("sha512").update(fs.readFileSync(exe)).digest("base64")) erreurs.push("latest.yml : sha512 différent de celui de " + nom + ".");
+            if (!fs.existsSync(exe + ".blockmap")) erreurs.push(nom + ".blockmap absent de sortie/prod.");
+            if (erreurs.length) { for (const e of erreurs) console.error("::error::" + e); process.exit(1); }
+            console.log("latest.yml : version " + version + ", path et sha512 conformes à " + nom + ", blockmap présent.");
+          '
           if [ ! -f entra.json ]; then
             echo "::error::entra.json absent de source/cpxia : fabrication refusée (#180)."
             exit 1
@@ -347,83 +344,80 @@ jobs:
               if (embarque !== source) { console.error("::error::" + chemin + " : clientId différent de celui de ENTRA_JSON."); process.exit(1); }
             }
             console.log("resources/entra.json embarqué dans la prod, même clientId que ENTRA_JSON.");
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "Entra (" + process.env.SYSTEME + ") : clientId " + source + "\n");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "Entra (windows) : clientId " + source + "\n");
           '
 
-      # CA-3 : chaque .exe s'installe et l'application tient 30 secondes.
-      # #221 : noms (installeur, exécutable, processus) lus dans NOMS_BINAIRES.
-      - name: Installer et lancer chaque .exe
-        if: matrix.systeme == 'windows'
+      # CA-4 (#203) : installeur puis portable ; chaque application doit ouvrir sa fenêtre
+      # en 90 s au plus, puis rester active 10 s. Le délai mesuré est écrit au journal.
+      # Les deux « Start-Sleep -Seconds 2 » restants libèrent le verrou d'instance unique :
+      # ce ne sont pas des attentes de démarrage.
+      # #221 : noms (installeur, portable, exécutable, processus) lus dans NOMS_BINAIRES.
+      - name: Installer et lancer l'installeur et le portable
         shell: pwsh
         working-directory: source/cpxia
         run: |
           Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
-          $noms = Get-Content $env:NOMS_BINAIRES -Raw | ConvertFrom-Json
-          $essais = @(
-            @{ Dossier = 'sortie/recette'; Noms = $noms.recette },
-            @{ Dossier = 'sortie/prod';    Noms = $noms.prod }
-          )
-          foreach ($essai in $essais) {
-            $executable = $essai.Noms.executable
-            $processus = [IO.Path]::GetFileNameWithoutExtension($executable)
-            $setup = Join-Path $essai.Dossier $essai.Noms.installeur
-            if (-not (Test-Path $setup -PathType Leaf)) { throw "Installeur $($essai.Noms.installeur) introuvable dans $($essai.Dossier)." }
-            $installation = Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList '/S' -Wait -PassThru
-            if ($installation.ExitCode -ne 0) { throw "$($essai.Noms.installeur) : installation en échec (code $($installation.ExitCode))." }
-            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter $executable | Select-Object -First 1
-            if (-not $exe) { throw "$executable introuvable après l'installation." }
-            # L'installeur peut lancer l'application : on repart d'aucune instance (verrou d'instance unique).
+          $noms = (Get-Content $env:NOMS_BINAIRES -Raw | ConvertFrom-Json).($env:COTE)
+          $dossier = "sortie/$($env:COTE)"
+          $executable = $noms.executable
+          $processus = [IO.Path]::GetFileNameWithoutExtension($executable)
+          function Test-Demarrage($Libelle, $Lanceur) {
+            $max = 90; $stable = 10
+            $chrono = [Diagnostics.Stopwatch]::StartNew()
+            $appli = $null
+            while (-not $appli) {
+              $appli = Get-Process -Name $processus -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+              if ($appli) { break }
+              if ($Lanceur.HasExited -and -not (Get-Process -Name $processus -ErrorAction SilentlyContinue)) { throw "$Libelle : arrêté avant d'ouvrir sa fenêtre (code $($Lanceur.ExitCode))." }
+              if ($chrono.Elapsed.TotalSeconds -ge $max) { throw "$Libelle : aucune fenêtre après $max s." }
+              Start-Sleep -Milliseconds 500
+            }
+            $delai = [math]::Round($chrono.Elapsed.TotalSeconds, 1)
+            Write-Host "$Libelle : fenêtre ouverte en $delai s."
+            Start-Sleep -Seconds $stable
+            if ($appli.HasExited) { throw "$Libelle : arrêté moins de $stable s après l'ouverture de sa fenêtre." }
+            Write-Host "$Libelle : toujours actif $stable s après l'ouverture de sa fenêtre."
+            "| $Libelle | $delai s |" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
             Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
-            Start-Sleep -Seconds 2
-            $appli = Start-Process -FilePath $exe.FullName -PassThru
-            Start-Sleep -Seconds 30
-            if ($appli.HasExited) { throw "$processus s'est arrêté avant 30 secondes (code $($appli.ExitCode))." }
-            Write-Host "$processus : démarré et toujours actif après 30 secondes."
-            Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (-not $Lanceur.HasExited) { Stop-Process -Id $Lanceur.Id -Force -ErrorAction SilentlyContinue }
           }
+          "| Démarrage | Fenêtre ouverte en |`n| --- | --- |" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          # Installeur
+          $setup = Join-Path $dossier $noms.installeur
+          if (-not (Test-Path $setup -PathType Leaf)) { throw "Installeur $($noms.installeur) introuvable dans $dossier." }
+          $installation = Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList '/S' -Wait -PassThru
+          if ($installation.ExitCode -ne 0) { throw "$($noms.installeur) : installation en échec (code $($installation.ExitCode))." }
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter $executable | Select-Object -First 1
+          if (-not $exe) { throw "$executable introuvable après l'installation." }
+          # L'installeur peut lancer l'application : on repart d'aucune instance (verrou d'instance unique).
+          Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          Test-Demarrage "$processus (installé)" (Start-Process -FilePath $exe.FullName -PassThru)
+          # Portable : il extrait l'application puis la lance ; on suit le processus de l'application.
+          $portable = Join-Path $dossier $noms.portable
+          if (-not (Test-Path $portable -PathType Leaf)) { throw "Portable $($noms.portable) introuvable dans $dossier." }
+          Start-Sleep -Seconds 2
+          Test-Demarrage $noms.portable (Start-Process -FilePath (Resolve-Path $portable).Path -PassThru)
 
-      # #69 : chaque portable démarre sans installation et l'application tient 30 secondes.
-      # Le portable extrait l'application puis la lance : on contrôle le processus de l'application.
-      - name: Lancer chaque .exe portable
-        if: matrix.systeme == 'windows'
-        shell: pwsh
-        working-directory: source/cpxia
-        run: |
-          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
-          $noms = Get-Content $env:NOMS_BINAIRES -Raw | ConvertFrom-Json
-          $essais = @(
-            @{ Dossier = 'sortie/recette'; Noms = $noms.recette },
-            @{ Dossier = 'sortie/prod';    Noms = $noms.prod }
-          )
-          foreach ($essai in $essais) {
-            $processus = [IO.Path]::GetFileNameWithoutExtension($essai.Noms.executable)
-            $portable = Join-Path $essai.Dossier $essai.Noms.portable
-            if (-not (Test-Path $portable -PathType Leaf)) { throw "Portable $($essai.Noms.portable) introuvable dans $($essai.Dossier)." }
-            Get-Process -Name $processus -ErrorAction SilentlyContinue | Stop-Process -Force
-            Start-Sleep -Seconds 2
-            $lanceur = Start-Process -FilePath (Resolve-Path $portable).Path -PassThru
-            Start-Sleep -Seconds 30
-            $appli = Get-Process -Name $processus -ErrorAction SilentlyContinue
-            if (-not $appli) { throw "$($essai.Noms.portable) : l'application n'est plus active après 30 secondes." }
-            Write-Host "$($essai.Noms.portable) : démarré et toujours actif après 30 secondes."
-            $appli | Stop-Process -Force
-            if (-not $lanceur.HasExited) { Stop-Process -Id $lanceur.Id -Force -ErrorAction SilentlyContinue }
-          }
-
+      # #203 : un artefact par côté. La racine de l'artefact est l'ancêtre commun des
+      # motifs (sortie/), pas celui des fichiers trouvés : binaires-recette contient
+      # recette/…, binaires-prod contient prod/…. Ne pas remplacer les motifs « sortie/*/ »
+      # par un chemin du côté : la racine deviendrait sortie/<côté>/ et attester /
+      # publier-recette ne retrouveraient plus binaires/recette et binaires/prod.
+      # Noms lus dans la source (#221). latest.yml et blockmap : prod seulement (#70) ;
+      # absents du côté recette, sans erreur tant qu'il reste des fichiers.
       - name: Conserver les binaires
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: binaires-${{ matrix.systeme }}
+          name: binaires-${{ matrix.cote }}
           # Installeur et portable ; pour la prod seulement (#70), le latest.yml et le
           # blockmap de l'installeur, lus par electron-updater. Pas le latest.yml de
-          # recette (il pointe vers l'installeur de recette). Noms lus dans la source (#221).
+          # recette (il pointe vers l'installeur de recette).
           path: |
-            source/cpxia/sortie/recette/${{ steps.noms.outputs.installeur_recette }}
-            source/cpxia/sortie/recette/${{ steps.noms.outputs.portable_recette }}
-            source/cpxia/sortie/prod/${{ steps.noms.outputs.installeur_prod }}
-            source/cpxia/sortie/prod/${{ steps.noms.outputs.portable_prod }}
+            source/cpxia/sortie/*/${{ steps.noms.outputs.installeur }}
+            source/cpxia/sortie/*/${{ steps.noms.outputs.portable }}
             source/cpxia/sortie/prod/latest.yml
-            source/cpxia/sortie/prod/${{ steps.noms.outputs.installeur_prod }}.blockmap
+            source/cpxia/sortie/prod/${{ steps.noms.outputs.installeur }}.blockmap
           retention-days: 1
           if-no-files-found: error
 
@@ -440,7 +434,8 @@ jobs:
       - name: Récupérer les binaires
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: binaires-windows
+          pattern: binaires-*
+          merge-multiple: true
           path: binaires
 
       - name: Attester la provenance
@@ -468,7 +463,8 @@ jobs:
       - name: Récupérer les binaires
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: binaires-windows
+          pattern: binaires-*
+          merge-multiple: true
           path: binaires
 
       - name: Vérifier les releases existantes
